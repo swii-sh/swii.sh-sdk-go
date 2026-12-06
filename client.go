@@ -1,0 +1,389 @@
+// Package swiish provides the Go client SDK for embedding swii.sh zero-trust
+// portals and overlay listeners directly inside Go applications.
+package swiish
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/swii-sh/swii.sh-proto/pb"
+)
+
+type streamProofContextKey struct{}
+
+// PortalTLSConfig configures gateway-managed TLS termination, SNI routing, and
+// optional automated ACME certificate issuance for a portal.
+type PortalTLSConfig struct {
+	Enabled bool
+	SNI     string
+}
+
+// OIDCConfig defines external OIDC authentication settings enforced at the gateway.
+type OIDCConfig struct {
+	Issuer       string   `json:"issuer" yaml:"issuer"`
+	ClientID     string   `json:"client_id" yaml:"client_id"`
+	ClientSecret string   `json:"client_secret,omitempty" yaml:"client_secret,omitempty"`
+	Scopes       []string `json:"scopes,omitempty" yaml:"scopes,omitempty"`
+	RedirectURL  string   `json:"redirect_url,omitempty" yaml:"redirect_url,omitempty"`
+	IDP          string   `json:"idp,omitempty" yaml:"idp,omitempty"`
+}
+
+// ToProto converts OIDCConfig to pb.OIDCConfig.
+func (c *OIDCConfig) ToProto() *pb.OIDCConfig {
+	if c == nil {
+		return nil
+	}
+	return &pb.OIDCConfig{
+		Issuer:       c.Issuer,
+		ClientId:     c.ClientID,
+		ClientSecret: c.ClientSecret,
+		Scopes:       c.Scopes,
+		RedirectUrl:  c.RedirectURL,
+	}
+}
+
+// Config configures a swiish client SDK connection and listener.
+type Config struct {
+	// GatewayAddr is the address of the parent swiish gateway (e.g. "swii.sh:5858").
+	// Falls back to SWIISH_GATEWAY when empty.
+	GatewayAddr string
+
+	// NetworkID scopes this listener to a named overlay network.
+	// Falls back to SWIISH_NETWORK_ID when empty.
+	NetworkID string
+
+	// AuthToken is the secret token for token strategy authentication (or stateless swt1. capability token).
+	// Falls back to SWIISH_AUTH_TOKEN when empty.
+	AuthToken string
+
+	// AuthCert is the path to the certificate file for mTLS strategy authentication.
+	// Falls back to SWIISH_AUTH_CERT when empty.
+	AuthCert string
+
+	// AuthKey is the path to the private key file for mTLS strategy authentication.
+	// Falls back to SWIISH_AUTH_KEY when empty.
+	AuthKey string
+
+	// AuthCA is the optional path to a PEM-encoded CA certificate pool used to verify
+	// the gateway TLS certificate and asymmetric stream authorization proofs.
+	// Falls back to SWIISH_AUTH_CA when empty.
+	AuthCA string
+
+	// Scheme determines the gateway protocol handler (e.g. "http", "tcp", "ssh").
+	// Falls back to SWIISH_SCHEME, or "http" if both are empty.
+	Scheme string
+
+	// Name is the portal name registered on the gateway (e.g. "my-app").
+	// Falls back to SWIISH_PORTAL_NAME when empty.
+	Name string
+
+	// OIDC configures optional OIDC external authentication on the portal.
+	OIDC *OIDCConfig
+
+	// AuthPole configures optional Auth Pole authorization on the portal.
+	// When OIDC is nil and AuthPole is set, Listen resolves (or auto-provisions)
+	// the Auth Pole OIDC configuration automatically.
+	AuthPole *AuthPoleConfig
+
+	// PortalTLS configures gateway-side TLS termination, custom SNI, and automatic ACME certs.
+	// Falls back to SWIISH_PORTAL_TLS_ENABLED and SWIISH_PORTAL_SNI when nil.
+	PortalTLS *PortalTLSConfig
+
+	// InsecureSkipVerify disables verification of the gateway TLS certificate.
+	// By default the gateway certificate is verified against AuthCA (if set) or system roots.
+	// Falls back to SWIISH_INSECURE_SKIP_VERIFY when false.
+	InsecureSkipVerify bool
+
+	// TLSConfig is the optional custom TLS configuration for the QUIC transport layer.
+	TLSConfig *tls.Config
+
+	// Logger is an optional custom structured logger. If nil, slog.Default() is used.
+	Logger *slog.Logger
+}
+
+// Identity holds the verified end-user identity extracted from a request's StreamAuthorizationProof.
+type Identity struct {
+	UserID   string
+	Realm    string
+	Email    string
+	Username string
+	Name     string
+	Roles    []string
+	Claims   map[string]string
+	Proof    *pb.StreamAuthorizationProof
+}
+
+func parseEnvBool(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func applyEnvDefaults(cfg Config) Config {
+	if cfg.GatewayAddr == "" {
+		cfg.GatewayAddr = strings.TrimSpace(os.Getenv("SWIISH_GATEWAY"))
+	}
+	if cfg.NetworkID == "" {
+		cfg.NetworkID = strings.TrimSpace(os.Getenv("SWIISH_NETWORK_ID"))
+	}
+	if cfg.AuthToken == "" {
+		cfg.AuthToken = strings.TrimSpace(os.Getenv("SWIISH_AUTH_TOKEN"))
+	}
+	if cfg.AuthCert == "" {
+		cfg.AuthCert = strings.TrimSpace(os.Getenv("SWIISH_AUTH_CERT"))
+	}
+	if cfg.AuthKey == "" {
+		cfg.AuthKey = strings.TrimSpace(os.Getenv("SWIISH_AUTH_KEY"))
+	}
+	if cfg.AuthCA == "" {
+		cfg.AuthCA = strings.TrimSpace(os.Getenv("SWIISH_AUTH_CA"))
+	}
+	if cfg.Scheme == "" {
+		cfg.Scheme = strings.TrimSpace(os.Getenv("SWIISH_SCHEME"))
+	}
+	if cfg.Scheme == "" {
+		cfg.Scheme = "http"
+	}
+	if cfg.Name == "" {
+		cfg.Name = strings.TrimSpace(os.Getenv("SWIISH_PORTAL_NAME"))
+	}
+	if cfg.PortalTLS == nil {
+		envEnabled := parseEnvBool(os.Getenv("SWIISH_PORTAL_TLS_ENABLED"))
+		envSNI := strings.TrimSpace(os.Getenv("SWIISH_PORTAL_SNI"))
+		if envEnabled || envSNI != "" {
+			cfg.PortalTLS = &PortalTLSConfig{
+				Enabled: envEnabled,
+				SNI:     envSNI,
+			}
+		}
+	}
+	if !cfg.InsecureSkipVerify && parseEnvBool(os.Getenv("SWIISH_INSECURE_SKIP_VERIFY")) {
+		cfg.InsecureSkipVerify = true
+	}
+	return cfg
+}
+
+// StreamProof returns the verified StreamAuthorizationProof attached to a stream
+// accepted from a listener returned by Listen, if present.
+func StreamProof(conn net.Conn) (*pb.StreamAuthorizationProof, bool) {
+	if pc, ok := conn.(*ProofConn); ok && pc.Proof() != nil {
+		return pc.Proof(), true
+	}
+	return nil, false
+}
+
+// ContextWithProof attaches a StreamAuthorizationProof to ctx.
+func ContextWithProof(ctx context.Context, proof *pb.StreamAuthorizationProof) context.Context {
+	if proof == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, streamProofContextKey{}, proof)
+}
+
+// ConnContext returns an http.Server ConnContext hook that attaches the verified
+// StreamAuthorizationProof from an accepted swiish net.Conn onto each request's
+// context so handlers can inspect it via RequestProof(r).
+func ConnContext(next func(context.Context, net.Conn) context.Context) func(context.Context, net.Conn) context.Context {
+	return func(ctx context.Context, c net.Conn) context.Context {
+		if proof, ok := StreamProof(c); ok {
+			ctx = ContextWithProof(ctx, proof)
+		}
+		if next != nil {
+			ctx = next(ctx, c)
+		}
+		return ctx
+	}
+}
+
+// RequestProof retrieves the verified StreamAuthorizationProof attached to an
+// incoming HTTP request by ConnContext or ListenAndServeHTTP, if present.
+func RequestProof(r *http.Request) (*pb.StreamAuthorizationProof, bool) {
+	if r == nil {
+		return nil, false
+	}
+	proof, ok := r.Context().Value(streamProofContextKey{}).(*pb.StreamAuthorizationProof)
+	return proof, ok && proof != nil
+}
+
+// RequestIdentity returns the structured, cryptographically verified client identity
+// from an HTTP request's StreamAuthorizationProof, if present.
+func RequestIdentity(r *http.Request) (Identity, bool) {
+	proof, ok := RequestProof(r)
+	if !ok || proof.GetClient() == nil {
+		return Identity{}, false
+	}
+	cl := proof.GetClient()
+	claims := make(map[string]string, len(cl.GetClaims()))
+	for k, v := range cl.GetClaims() {
+		claims[k] = v
+	}
+	var roles []string
+	if raw := strings.TrimSpace(claims["roles"]); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if role := strings.TrimSpace(part); role != "" {
+				roles = append(roles, role)
+			}
+		}
+	}
+	return Identity{
+		UserID:   cl.GetUserId(),
+		Realm:    cl.GetRealm(),
+		Email:    claims["email"],
+		Username: claims["preferred_username"],
+		Name:     claims["name"],
+		Roles:    roles,
+		Claims:   claims,
+		Proof:    proof,
+	}, true
+}
+
+// Listen connects to the remote gateway, authenticates, registers the portal
+// subscription, and returns a net.Listener.
+// The returned listener yields incoming connection streams dialled by the gateway.
+func Listen(ctx context.Context, cfg Config) (net.Listener, error) {
+	cfg = applyEnvDefaults(cfg)
+
+	if cfg.GatewayAddr == "" {
+		return nil, errors.New("swiish.Listen: GatewayAddr must be set")
+	}
+	if cfg.NetworkID == "" {
+		return nil, errors.New("swiish.Listen: NetworkID must be set")
+	}
+	if cfg.Scheme == "" || cfg.Name == "" {
+		return nil, errors.New("swiish.Listen: Scheme and Name must be set")
+	}
+
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	portalHost := cfg.Name
+	if cfg.PortalTLS != nil && strings.TrimSpace(cfg.PortalTLS.SNI) != "" {
+		portalHost = strings.TrimSpace(cfg.PortalTLS.SNI)
+	}
+
+	oidcCfg := cfg.OIDC
+	if oidcCfg == nil && cfg.AuthPole != nil {
+		var err error
+		oidcCfg, err = cfg.AuthPole.ResolveOIDC(ctx, cfg.Name, DefaultPortalRedirectURIs(portalHost), nil)
+		if err != nil {
+			return nil, fmt.Errorf("swiish.Listen: failed to configure Auth Pole: %w", err)
+		}
+	}
+
+	var clientCert *tls.Certificate
+	if cfg.AuthToken == "" {
+		if cfg.AuthCert != "" && cfg.AuthKey != "" {
+			cert, err := tls.LoadX509KeyPair(cfg.AuthCert, cfg.AuthKey)
+			if err != nil {
+				return nil, fmt.Errorf("swiish.Listen: failed to load cert: %w", err)
+			}
+			clientCert = &cert
+		} else {
+			return nil, errors.New("swiish.Listen: either AuthToken or AuthCert/AuthKey must be configured")
+		}
+	}
+
+	var caPool *x509.CertPool
+	if cfg.AuthCA != "" {
+		caBytes, err := os.ReadFile(cfg.AuthCA)
+		if err != nil {
+			return nil, fmt.Errorf("swiish.Listen: failed to read AuthCA %q: %w", cfg.AuthCA, err)
+		}
+		caPool = x509.NewCertPool()
+		if !caPool.AppendCertsFromPEM(caBytes) {
+			return nil, fmt.Errorf("swiish.Listen: failed to parse AuthCA certificates from %q", cfg.AuthCA)
+		}
+	}
+
+	var clientTLS *tls.Config
+	if cfg.TLSConfig != nil {
+		clientTLS = cfg.TLSConfig.Clone()
+	} else {
+		clientTLS = &tls.Config{
+			InsecureSkipVerify: cfg.InsecureSkipVerify, // #nosec G402 – explicit caller opt-in only
+			MinVersion:         tls.VersionTLS13,
+			NextProtos:         []string{"swiish", "quic", "amp"},
+		}
+	}
+	if caPool != nil && clientTLS.RootCAs == nil {
+		clientTLS.RootCAs = caPool
+	}
+	if clientCert != nil && len(clientTLS.Certificates) == 0 {
+		clientTLS.Certificates = []tls.Certificate{*clientCert}
+	}
+
+	var portalTLS *PortalTLSConfig
+	if cfg.PortalTLS != nil && (cfg.PortalTLS.Enabled || strings.TrimSpace(cfg.PortalTLS.SNI) != "") {
+		portalTLS = &PortalTLSConfig{
+			Enabled: cfg.PortalTLS.Enabled,
+			SNI:     strings.TrimSpace(cfg.PortalTLS.SNI),
+		}
+	}
+
+	ln, err := dialQuic(ctx, logger, dialOptions{
+		Addr:      cfg.GatewayAddr,
+		NetworkID: cfg.NetworkID,
+		AuthToken: cfg.AuthToken,
+		Cert:      clientCert,
+		TLSConfig: clientTLS,
+		RootCAs:   clientTLS.RootCAs,
+		Scheme:    cfg.Scheme,
+		Name:      cfg.Name,
+		OIDC:      oidcCfg,
+		PortalTLS: portalTLS,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("swiish.Listen: failed to establish connection: %w", err)
+	}
+
+	return ln, nil
+}
+
+// ListenAndServeHTTP connects to the gateway via Listen, serves handler with an
+// http.Server configured with ConnContext (so handlers can read RequestProof),
+// and gracefully closes when ctx is canceled.
+func ListenAndServeHTTP(ctx context.Context, cfg Config, handler http.Handler) error {
+	if handler == nil {
+		return errors.New("swiish.ListenAndServeHTTP: handler must not be nil")
+	}
+	ln, err := Listen(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{
+		Handler:           handler,
+		ConnContext:       ConnContext(nil),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+		_ = ln.Close()
+	}()
+	go func() {
+		errCh <- srv.Serve(ln)
+	}()
+	err = <-errCh
+	if errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return nil
+	}
+	return err
+}

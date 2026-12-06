@@ -1,0 +1,72 @@
+# swii.sh Go SDK
+
+Embed [swii.sh](https://swii.sh) zero-trust ingress directly in your Go application. Your app dials out to the gateway over QUIC, so it needs no public IP, no open inbound ports, and no sidecar.
+
+## Install
+
+```bash
+go get github.com/swii-sh/swii.sh-sdk-go
+```
+
+## Quick Start
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net/http"
+	"os/signal"
+	"syscall"
+
+	swiish "github.com/swii-sh/swii.sh-sdk-go"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if id, ok := swiish.RequestIdentity(r); ok {
+			fmt.Fprintf(w, "Hello %s!\n", id.Email)
+			return
+		}
+		fmt.Fprintln(w, "Hello from Go over swiish!")
+	})
+
+	// Reads SWIISH_GATEWAY, SWIISH_NETWORK_ID, SWIISH_AUTH_TOKEN, SWIISH_PORTAL_NAME,
+	// and optional SWIISH_PORTAL_TLS_ENABLED / SWIISH_PORTAL_SNI from the environment.
+	log.Fatal(swiish.ListenAndServeHTTP(ctx, swiish.Config{
+		Name: "my-app",
+	}, mux))
+}
+```
+
+## Custom Domains & OIDC
+
+```go
+err := swiish.ListenAndServeHTTP(ctx, swiish.Config{
+	Name: "my-app",
+	PortalTLS: &swiish.PortalTLSConfig{
+		Enabled: true,
+		SNI:     "app.example.com",
+	},
+	OIDC: &swiish.OIDCConfig{
+		Issuer:   "https://authpole.swii.sh/organizations/acme",
+		ClientID: "my-app",
+	},
+}, mux)
+```
+
+For lower-level protocols (`tcp`, `ssh`, or custom `http.Server`), call `swiish.Listen(ctx, cfg)` to obtain a `net.Listener`. Use `ConnContext: swiish.ConnContext(nil)` on your `http.Server` to keep `swiish.RequestIdentity(r)` and `swiish.RequestProof(r)` working.
+
+## Shared Protobuf Types
+
+Wire and proof protobuf structs come from [`swii-sh/swii.sh-proto`](https://github.com/swii-sh/swii.sh-proto).
+
+## License
+
+[MIT](LICENSE)
