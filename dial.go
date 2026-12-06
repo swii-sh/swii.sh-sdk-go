@@ -34,6 +34,13 @@ func (c *ProofConn) Read(p []byte) (int, error) {
 	return c.reader.Read(p)
 }
 
+func (c *ProofConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+
 // Proof returns the verified StreamAuthorizationProof attached to this stream, if present.
 func (c *ProofConn) Proof() *pb.StreamAuthorizationProof {
 	return c.proof
@@ -80,7 +87,13 @@ func (c *quicStreamConn) Write(p []byte) (int, error) {
 	}
 	return n, err
 }
-func (c *quicStreamConn) Close() error                       { return c.close() }
+func (c *quicStreamConn) Close() error { return c.close() }
+func (c *quicStreamConn) CloseWrite() error {
+	if c.stream != nil {
+		return c.stream.Close()
+	}
+	return c.Close()
+}
 func (c *quicStreamConn) SetDeadline(t time.Time) error      { return c.stream.SetDeadline(t) }
 func (c *quicStreamConn) SetReadDeadline(t time.Time) error  { return c.stream.SetReadDeadline(t) }
 func (c *quicStreamConn) SetWriteDeadline(t time.Time) error { return c.stream.SetWriteDeadline(t) }
