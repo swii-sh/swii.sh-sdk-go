@@ -53,7 +53,7 @@ func (c *OIDCConfig) ToProto() *pb.OIDCConfig {
 
 // Config configures a swiish client SDK connection and listener.
 type Config struct {
-	// GatewayAddr is the address of the parent swiish gateway (e.g. "swii.sh:5858").
+	// GatewayAddr is the address of the parent swiish gateway (e.g. "edge.swii.sh:5858").
 	// Falls back to SWIISH_GATEWAY when empty.
 	GatewayAddr string
 
