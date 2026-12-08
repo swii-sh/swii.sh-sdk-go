@@ -37,22 +37,29 @@ func main() {
 		fmt.Fprintln(w, "Hello from Go over swiish!")
 	})
 
-	// Reads SWIISH_GATEWAY, SWIISH_NETWORK_ID, SWIISH_AUTH_TOKEN, SWIISH_PORTAL_NAME,
-	// and optional SWIISH_PORTAL_TLS_ENABLED / SWIISH_PORTAL_SNI from the environment.
+	// Reads SWIISH_GATEWAY, SWIISH_ORG (or SWIISH_NETWORK_ID), SWIISH_AUTH_TOKEN,
+	// SWIISH_PORTAL_NAME, and optional SWIISH_DOMAIN / SWIISH_PORTAL_TLS_ENABLED / SWIISH_PORTAL_SNI.
 	log.Fatal(swiish.ListenAndServeHTTP(ctx, swiish.Config{
+		Org:  "acme",   // → https://my-app.acme.swii.sh
 		Name: "my-app",
 	}, mux))
 }
 ```
 
-## Custom Domains & OIDC
+## Multitenant Organizations & Custom Domains
+
+In multitenant mode, every organization gets an isolated runtime (`network.Network` + `secrets.Registry`), encrypted DNS TXT state (`_swiish.<org>.swii.sh`), and org-scoped TLS storage:
+
+- **Platform portals**: `https://<name>.<org>.swii.sh` (set `Org` or `SWIISH_ORG` with an org-bound `swt1.` token)
+- **Custom-domain portals**: `https://<name>.<domain>` (without the org slug) — verify domain ownership via `_swiish.<domain>` TXT record and choose any of 5 TLS modes (`managed_acme`, `custom_acme`, `byoc`, `ssm`, or zero-knowledge `passthrough`).
 
 ```go
 err := swiish.ListenAndServeHTTP(ctx, swiish.Config{
-	Name: "my-app",
+	Org:    "acme",
+	Domain: "acme.com", // derives SNI "my-app.acme.com" (no org slug)
+	Name:   "my-app",
 	PortalTLS: &swiish.PortalTLSConfig{
 		Enabled: true,
-		SNI:     "app.example.com",
 	},
 	OIDC: &swiish.OIDCConfig{
 		Issuer:   "https://authpole.swii.sh/organizations/acme",

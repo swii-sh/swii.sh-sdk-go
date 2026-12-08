@@ -161,3 +161,39 @@ func TestVerifyProofHMAC(t *testing.T) {
 	require.NoError(t, VerifyProofHMAC(proof, token))
 	require.Error(t, VerifyProofHMAC(proof, "wrong-token"))
 }
+
+func TestMultitenantOrgAndDomainDefaults(t *testing.T) {
+	t.Setenv("SWIISH_NETWORK_ID", "")
+	t.Setenv("SWIISH_ORG", "acme")
+	t.Setenv("SWIISH_DOMAIN", "acme.com")
+	t.Setenv("SWIISH_PORTAL_NAME", "api")
+	t.Setenv("SWIISH_PORTAL_SNI", "")
+	t.Setenv("SWIISH_PORTAL_TLS_ENABLED", "")
+
+	fromEnv := applyEnvDefaults(Config{})
+	assert.Equal(t, "acme", fromEnv.Org)
+	assert.Equal(t, "acme", fromEnv.NetworkID)
+	assert.Equal(t, "acme.com", fromEnv.Domain)
+	require.NotNil(t, fromEnv.PortalTLS)
+	assert.Equal(t, "api.acme.com", fromEnv.PortalTLS.SNI)
+
+	// Explicit SNI takes precedence over Domain.
+	withSNI := applyEnvDefaults(Config{
+		Org:       "acme",
+		Domain:    "acme.com",
+		Name:      "api",
+		PortalTLS: &PortalTLSConfig{Enabled: true, SNI: "custom.acme.com"},
+	})
+	require.NotNil(t, withSNI.PortalTLS)
+	assert.Equal(t, "custom.acme.com", withSNI.PortalTLS.SNI)
+
+	// Already-qualified Name does not double-append Domain.
+	alreadyQualified := applyEnvDefaults(Config{
+		Org:    "acme",
+		Domain: ".ACME.com",
+		Name:   "api.acme.com",
+	})
+	require.NotNil(t, alreadyQualified.PortalTLS)
+	assert.Equal(t, "api.acme.com", alreadyQualified.PortalTLS.SNI)
+}
+
