@@ -57,8 +57,17 @@ type Config struct {
 	// Falls back to SWIISH_GATEWAY when empty.
 	GatewayAddr string
 
-	// NetworkID scopes this listener to a named overlay network.
-	// Falls back to SWIISH_NETWORK_ID when empty.
+	// Org is the multitenant organization slug (e.g. "acme" for <name>.acme.swii.sh).
+	// Falls back to SWIISH_ORG when empty, and is used as NetworkID when NetworkID is empty.
+	Org string
+
+	// Domain is an optional verified custom domain owned by the organization (e.g. "acme.com").
+	// When set without an explicit PortalTLS.SNI, the portal SNI is derived as <name>.<domain>
+	// (without the org slug). Falls back to SWIISH_DOMAIN when empty.
+	Domain string
+
+	// NetworkID scopes this listener to a named overlay network or organization realm.
+	// Falls back to SWIISH_NETWORK_ID, then Org / SWIISH_ORG, when empty.
 	NetworkID string
 
 	// AuthToken is the secret token for token strategy authentication (or stateless swt1. capability token).
@@ -131,12 +140,33 @@ func parseEnvBool(raw string) bool {
 	}
 }
 
+func resolveDomainSNI(name, domain string) string {
+	dom := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	pName := strings.TrimSpace(name)
+	if dom == "" || pName == "" {
+		return ""
+	}
+	if strings.HasSuffix(strings.ToLower(pName), "."+dom) {
+		return pName
+	}
+	return pName + "." + dom
+}
+
 func applyEnvDefaults(cfg Config) Config {
 	if cfg.GatewayAddr == "" {
 		cfg.GatewayAddr = strings.TrimSpace(os.Getenv("SWIISH_GATEWAY"))
 	}
+	if cfg.Org == "" {
+		cfg.Org = strings.TrimSpace(os.Getenv("SWIISH_ORG"))
+	}
+	if cfg.Domain == "" {
+		cfg.Domain = strings.TrimSpace(os.Getenv("SWIISH_DOMAIN"))
+	}
 	if cfg.NetworkID == "" {
 		cfg.NetworkID = strings.TrimSpace(os.Getenv("SWIISH_NETWORK_ID"))
+	}
+	if cfg.NetworkID == "" && cfg.Org != "" {
+		cfg.NetworkID = cfg.Org
 	}
 	if cfg.AuthToken == "" {
 		cfg.AuthToken = strings.TrimSpace(os.Getenv("SWIISH_AUTH_TOKEN"))
@@ -162,11 +192,20 @@ func applyEnvDefaults(cfg Config) Config {
 	if cfg.PortalTLS == nil {
 		envEnabled := parseEnvBool(os.Getenv("SWIISH_PORTAL_TLS_ENABLED"))
 		envSNI := strings.TrimSpace(os.Getenv("SWIISH_PORTAL_SNI"))
+		if envSNI == "" {
+			envSNI = resolveDomainSNI(cfg.Name, cfg.Domain)
+		}
 		if envEnabled || envSNI != "" {
 			cfg.PortalTLS = &PortalTLSConfig{
 				Enabled: envEnabled,
 				SNI:     envSNI,
 			}
+		}
+	} else if strings.TrimSpace(cfg.PortalTLS.SNI) == "" {
+		if derived := resolveDomainSNI(cfg.Name, cfg.Domain); derived != "" {
+			cp := *cfg.PortalTLS
+			cp.SNI = derived
+			cfg.PortalTLS = &cp
 		}
 	}
 	if !cfg.InsecureSkipVerify && parseEnvBool(os.Getenv("SWIISH_INSECURE_SKIP_VERIFY")) {
