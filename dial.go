@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"math/big"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,16 +48,18 @@ func (c *ProofConn) Proof() *pb.StreamAuthorizationProof {
 }
 
 type dialOptions struct {
-	Addr      string
-	NetworkID string
-	AuthToken string
-	Cert      *tls.Certificate
-	TLSConfig *tls.Config
-	RootCAs   *x509.CertPool
-	Scheme    string
-	Name      string
-	OIDC      *OIDCConfig
-	PortalTLS *PortalTLSConfig
+	Addr            string
+	NetworkID       string
+	AuthToken       string
+	TokenProvider   TokenProvider
+	InvalidateToken func()
+	Cert            *tls.Certificate
+	TLSConfig       *tls.Config
+	RootCAs         *x509.CertPool
+	Scheme          string
+	Name            string
+	OIDC            *OIDCConfig
+	PortalTLS       *PortalTLSConfig
 }
 
 type quicStreamConn struct {
@@ -154,7 +157,18 @@ func dialQuic(ctx context.Context, logger *slog.Logger, opts dialOptions) (net.L
 				}
 			}
 
-			qConn, err := quic.DialAddr(ctx, opts.Addr, tlsConf, &quic.Config{
+			connOpts := opts
+			if opts.TokenProvider != nil {
+				tok, tokErr := opts.TokenProvider(ctx)
+				if tokErr != nil {
+					hadErr = true
+					logger.Error("failed to acquire auth token", "err", tokErr)
+					continue
+				}
+				connOpts.AuthToken = strings.TrimSpace(tok)
+			}
+
+			qConn, err := quic.DialAddr(ctx, connOpts.Addr, tlsConf, &quic.Config{
 				MaxIncomingStreams:   10_000,
 				KeepAlivePeriod:      15 * time.Second,
 				HandshakeIdleTimeout: 20 * time.Second,
@@ -185,8 +199,11 @@ func dialQuic(ctx context.Context, logger *slog.Logger, opts dialOptions) (net.L
 			}
 
 			ampStream := amp.StreamServer(ctrlConn)
-			if err := sendHelloAndSub(ampStream, opts); err != nil {
+			if err := sendHelloAndSub(ampStream, connOpts); err != nil {
 				hadErr = true
+				if opts.InvalidateToken != nil {
+					opts.InvalidateToken()
+				}
 				logger.Error("failed to handshake upstream quic connection", "err", err)
 				_ = ctrlConn.Close()
 				continue
@@ -196,8 +213,11 @@ func dialQuic(ctx context.Context, logger *slog.Logger, opts dialOptions) (net.L
 			backoff = 100 * time.Millisecond
 			logger.Info("upstream connection established")
 
-			if err := handleStreams(ctx, qConn, ln, opts, logger); err != nil && ctx.Err() == nil {
+			if err := handleStreams(ctx, qConn, ln, connOpts, logger); err != nil && ctx.Err() == nil {
 				hadErr = true
+				if opts.InvalidateToken != nil {
+					opts.InvalidateToken()
+				}
 				logger.Warn("upstream connection lost", "err", err)
 			}
 
