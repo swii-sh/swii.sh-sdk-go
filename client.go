@@ -71,8 +71,38 @@ type Config struct {
 	NetworkID string
 
 	// AuthToken is the secret token for token strategy authentication (or stateless swt1. capability token).
+	// If an swk1. app key is supplied here, it is automatically exchanged for short-lived swt1. tokens.
 	// Falls back to SWIISH_AUTH_TOKEN when empty.
 	AuthToken string
+
+	// AppKey is an org-scoped, revocable swk1. app key automatically exchanged at TokenURL
+	// for short-lived swt1. session tokens on connect and reconnect.
+	// Falls back to SWIISH_APP_KEY when empty.
+	AppKey string
+
+	// OIDCToken is a federated OIDC workload JWT (e.g. GitHub Actions OIDC) exchanged at TokenURL
+	// for short-lived swt1. session tokens. Falls back to SWIISH_OIDC_TOKEN when empty.
+	OIDCToken string
+
+	// OIDCTokenFile is the path to an auto-rotating OIDC workload JWT file (such as a Kubernetes
+	// projected ServiceAccount token) re-read and exchanged automatically on connect and reconnect.
+	// Falls back to SWIISH_OIDC_TOKEN_FILE when empty.
+	OIDCTokenFile string
+
+	// TokenURL overrides the POST /auth/token exchange endpoint used by AppKey and OIDC workload auth.
+	// Falls back to SWIISH_TOKEN_URL, <SWIISH_CONSOLE_URL>/auth/token, or derived from GatewayAddr.
+	TokenURL string
+
+	// TokenProvider optionally supplies a dynamic gateway auth token (e.g. fresh swt1.)
+	// on every connect and reconnect.
+	TokenProvider TokenProvider
+
+	// OIDCTokenProvider optionally supplies a dynamic OIDC workload JWT (e.g. from cloud metadata)
+	// that the SDK exchanges at TokenURL for a short-lived swt1. token.
+	OIDCTokenProvider OIDCTokenProvider
+
+	// HTTPClient is an optional HTTP client used for token exchange requests.
+	HTTPClient *http.Client
 
 	// AuthCert is the path to the certificate file for mTLS strategy authentication.
 	// Falls back to SWIISH_AUTH_CERT when empty.
@@ -170,6 +200,22 @@ func applyEnvDefaults(cfg Config) Config {
 	}
 	if cfg.AuthToken == "" {
 		cfg.AuthToken = strings.TrimSpace(os.Getenv("SWIISH_AUTH_TOKEN"))
+	}
+	if cfg.AppKey == "" {
+		cfg.AppKey = strings.TrimSpace(os.Getenv("SWIISH_APP_KEY"))
+	}
+	if cfg.AppKey == "" && strings.HasPrefix(cfg.AuthToken, "swk1.") {
+		cfg.AppKey = cfg.AuthToken
+		cfg.AuthToken = ""
+	}
+	if cfg.OIDCToken == "" {
+		cfg.OIDCToken = strings.TrimSpace(os.Getenv("SWIISH_OIDC_TOKEN"))
+	}
+	if cfg.OIDCTokenFile == "" {
+		cfg.OIDCTokenFile = strings.TrimSpace(os.Getenv("SWIISH_OIDC_TOKEN_FILE"))
+	}
+	if cfg.TokenURL == "" {
+		cfg.TokenURL = strings.TrimSpace(os.Getenv("SWIISH_TOKEN_URL"))
 	}
 	if cfg.AuthCert == "" {
 		cfg.AuthCert = strings.TrimSpace(os.Getenv("SWIISH_AUTH_CERT"))
@@ -323,19 +369,6 @@ func Listen(ctx context.Context, cfg Config) (net.Listener, error) {
 		}
 	}
 
-	var clientCert *tls.Certificate
-	if cfg.AuthToken == "" {
-		if cfg.AuthCert != "" && cfg.AuthKey != "" {
-			cert, err := tls.LoadX509KeyPair(cfg.AuthCert, cfg.AuthKey)
-			if err != nil {
-				return nil, fmt.Errorf("swiish.Listen: failed to load cert: %w", err)
-			}
-			clientCert = &cert
-		} else {
-			return nil, errors.New("swiish.Listen: either AuthToken or AuthCert/AuthKey must be configured")
-		}
-	}
-
 	var caPool *x509.CertPool
 	if cfg.AuthCA != "" {
 		caBytes, err := os.ReadFile(cfg.AuthCA)
@@ -345,6 +378,29 @@ func Listen(ctx context.Context, cfg Config) (net.Listener, error) {
 		caPool = x509.NewCertPool()
 		if !caPool.AppendCertsFromPEM(caBytes) {
 			return nil, fmt.Errorf("swiish.Listen: failed to parse AuthCA certificates from %q", cfg.AuthCA)
+		}
+	}
+
+	var (
+		clientCert      *tls.Certificate
+		tokenProvider   = cfg.TokenProvider
+		invalidateToken func()
+	)
+	if tokenProvider == nil && (cfg.AppKey != "" || cfg.OIDCToken != "" || cfg.OIDCTokenFile != "" || cfg.OIDCTokenProvider != nil) {
+		resolver := newExchangingTokenResolver(cfg, caPool)
+		tokenProvider = resolver.Token
+		invalidateToken = resolver.Invalidate
+	}
+
+	if cfg.AuthToken == "" && tokenProvider == nil {
+		if cfg.AuthCert != "" && cfg.AuthKey != "" {
+			cert, err := tls.LoadX509KeyPair(cfg.AuthCert, cfg.AuthKey)
+			if err != nil {
+				return nil, fmt.Errorf("swiish.Listen: failed to load cert: %w", err)
+			}
+			clientCert = &cert
+		} else {
+			return nil, errors.New("swiish.Listen: either AuthToken or AuthCert/AuthKey (or AppKey, OIDCToken/OIDCTokenFile, or TokenProvider) must be configured")
 		}
 	}
 
@@ -374,16 +430,18 @@ func Listen(ctx context.Context, cfg Config) (net.Listener, error) {
 	}
 
 	ln, err := dialQuic(ctx, logger, dialOptions{
-		Addr:      cfg.GatewayAddr,
-		NetworkID: cfg.NetworkID,
-		AuthToken: cfg.AuthToken,
-		Cert:      clientCert,
-		TLSConfig: clientTLS,
-		RootCAs:   clientTLS.RootCAs,
-		Scheme:    cfg.Scheme,
-		Name:      cfg.Name,
-		OIDC:      oidcCfg,
-		PortalTLS: portalTLS,
+		Addr:            cfg.GatewayAddr,
+		NetworkID:       cfg.NetworkID,
+		AuthToken:       cfg.AuthToken,
+		TokenProvider:   tokenProvider,
+		InvalidateToken: invalidateToken,
+		Cert:            clientCert,
+		TLSConfig:       clientTLS,
+		RootCAs:         clientTLS.RootCAs,
+		Scheme:          cfg.Scheme,
+		Name:            cfg.Name,
+		OIDC:            oidcCfg,
+		PortalTLS:       portalTLS,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("swiish.Listen: failed to establish connection: %w", err)
