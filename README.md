@@ -1,6 +1,10 @@
 # swii.sh Go SDK
 
-Embed [swii.sh](https://swii.sh) zero-trust ingress directly in your Go application. Your app dials out to the gateway over QUIC, so it needs no public IP, no open inbound ports, and no sidecar.
+[![Go Reference](https://pkg.go.dev/badge/github.com/swii-sh/swii.sh-sdk-go.svg)](https://pkg.go.dev/github.com/swii-sh/swii.sh-sdk-go)
+[![Website](https://img.shields.io/badge/website-swii.sh-38bdf8?style=flat-square&labelColor=0b0e14)](https://swii.sh/sdk/go/)
+[![Docs](https://img.shields.io/badge/docs-swii.sh%2Fdocs-34d399?style=flat-square&labelColor=0b0e14)](https://swii.sh/docs/)
+
+Embed [swii.sh](https://swii.sh) (`swiish`) zero-trust ingress directly in your Go application. Your app dials out to the gateway over QUIC, so it needs no public IP, no open inbound ports, and no sidecar. See the [Go SDK guide](https://swii.sh/sdk/go/), [full documentation](https://swii.sh/docs/), and [tunnel comparisons](https://swii.sh/compare/).
 
 ## Install
 
