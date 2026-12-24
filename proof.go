@@ -51,6 +51,75 @@ func GetSignableBytes(proof *pb.StreamAuthorizationProof, nodeID string) []byte 
 	return h.Sum(nil)
 }
 
+// ProofVersionV2 identifies length-prefixed canonical StreamAuthorizationProof signing.
+const ProofVersionV2 uint32 = 2
+
+const proofV2Domain = "swiish-proof-v2\x00"
+
+func writeLenPrefixed(h interface{ Write([]byte) (int, error) }, b []byte) {
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(b)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write(b)
+}
+
+// GetSignableBytesV2 returns the length-prefixed canonical SHA-256 digest for a given hop.
+func GetSignableBytesV2(proof *pb.StreamAuthorizationProof, nodeID string) []byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte(proofV2Domain))
+	writeLenPrefixed(h, []byte(proof.SessionId))
+
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], uint64(proof.ExpiresAt))
+	_, _ = h.Write(buf[:])
+
+	writeLenPrefixed(h, []byte(proof.TargetPortal))
+	if proof.Client == nil {
+		_, _ = h.Write([]byte{0x00})
+	} else {
+		_, _ = h.Write([]byte{0x01})
+		writeLenPrefixed(h, []byte(proof.Client.UserId))
+		writeLenPrefixed(h, []byte(proof.Client.Realm))
+
+		var countBuf [4]byte
+		binary.BigEndian.PutUint32(countBuf[:], uint32(len(proof.Client.Claims)))
+		_, _ = h.Write(countBuf[:])
+
+		keys := make([]string, 0, len(proof.Client.Claims))
+		for k := range proof.Client.Claims {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			writeLenPrefixed(h, []byte(k))
+			writeLenPrefixed(h, []byte(proof.Client.Claims[k]))
+		}
+	}
+
+	writeLenPrefixed(h, []byte(nodeID))
+
+	var hopCountBuf [4]byte
+	binary.BigEndian.PutUint32(hopCountBuf[:], uint32(len(proof.Hops)))
+	_, _ = h.Write(hopCountBuf[:])
+	for _, hop := range proof.Hops {
+		writeLenPrefixed(h, []byte(hop.NodeId))
+		writeLenPrefixed(h, hop.Signature)
+	}
+
+	return h.Sum(nil)
+}
+
+func signableBytesForVersion(proof *pb.StreamAuthorizationProof, nodeID string, version uint32) ([]byte, error) {
+	switch version {
+	case 0, 1:
+		return GetSignableBytes(proof, nodeID), nil
+	case ProofVersionV2:
+		return GetSignableBytesV2(proof, nodeID), nil
+	default:
+		return nil, fmt.Errorf("unsupported stream proof version %d", version)
+	}
+}
+
 // VerifyProofAsymmetric verifies the entire signature chain of a proof in an mTLS environment.
 func VerifyProofAsymmetric(proof *pb.StreamAuthorizationProof, trustedCAPool *x509.CertPool) error {
 	if proof == nil {
@@ -93,9 +162,13 @@ func VerifyProofAsymmetric(proof *pb.StreamAuthorizationProof, trustedCAPool *x5
 			TargetPortal: proof.TargetPortal,
 			Client:       proof.Client,
 			Hops:         proof.Hops[:i],
+			Version:      proof.Version,
 		}
 
-		signable := GetSignableBytes(subProof, hop.NodeId)
+		signable, err := signableBytesForVersion(subProof, hop.NodeId, proof.Version)
+		if err != nil {
+			return err
+		}
 		digest := sha256.Sum256(signable)
 
 		if err = verifySignature(cert.PublicKey, digest[:], hop.Signature); err != nil {
@@ -130,9 +203,13 @@ func VerifyProofHMAC(proof *pb.StreamAuthorizationProof, token string) error {
 			TargetPortal: proof.TargetPortal,
 			Client:       proof.Client,
 			Hops:         proof.Hops[:i],
+			Version:      proof.Version,
 		}
 
-		signable := GetSignableBytes(subProof, hop.NodeId)
+		signable, err := signableBytesForVersion(subProof, hop.NodeId, proof.Version)
+		if err != nil {
+			return err
+		}
 		mac := hmac.New(sha256.New, []byte(token))
 		mac.Write(signable)
 		expected := mac.Sum(nil)
