@@ -13,7 +13,7 @@ require (
 	github.com/davecgh/go-spew v1.1.1 // indirect
 	github.com/kr/text v0.2.0 // indirect
 	github.com/pmezard/go-difflib v1.0.0 // indirect
-	github.com/swii-sh/swii.sh-proto v0.0.0-20261206124322-8fa28cd10785
+	github.com/swii-sh/swii.sh-proto v0.0.0-20261224120806-68bc937920e5
 	github.com/vmihailenco/msgpack/v5 v5.4.1 // indirect
 	github.com/vmihailenco/tagparser/v2 v2.0.0 // indirect
 	golang.org/x/crypto v0.52.0 // indirect
