@@ -50,16 +50,28 @@ func AuthPoleIssuerURL(baseURL, org string) string {
 	return fmt.Sprintf("%s/organizations/%s", base, url.PathEscape(org))
 }
 
-// DefaultPortalRedirectURIs returns standard HTTPS and HTTP callback URIs for a portal host.
+// DefaultPortalRedirectURIs returns standard HTTPS callback URIs for a portal host.
+// HTTP is included only for loopback development hosts.
 func DefaultPortalRedirectURIs(portalHost string) []string {
 	host := strings.TrimSpace(portalHost)
 	if host == "" {
 		return nil
 	}
-	return []string{
+	uris := []string{
 		fmt.Sprintf("https://%s/_swiish/callback", host),
-		fmt.Sprintf("http://%s/_swiish/callback", host),
 	}
+	hostname := strings.ToLower(host)
+	if idx := strings.LastIndexByte(hostname, ':'); idx >= 0 && !strings.HasPrefix(hostname, "[") {
+		hostname = hostname[:idx]
+	} else if strings.HasPrefix(hostname, "[") {
+		if end := strings.IndexByte(hostname, ']'); end > 0 {
+			hostname = hostname[1:end]
+		}
+	}
+	if hostname == "localhost" || hostname == "127.0.0.1" || hostname == "::1" {
+		uris = append(uris, fmt.Sprintf("http://%s/_swiish/callback", host))
+	}
+	return uris
 }
 
 type authPoleApplication struct {

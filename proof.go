@@ -120,6 +120,20 @@ func signableBytesForVersion(proof *pb.StreamAuthorizationProof, nodeID string, 
 	}
 }
 
+// VerifyTargetPortal ensures a verified proof is bound to expectedPortal (if non-empty).
+func VerifyTargetPortal(proof *pb.StreamAuthorizationProof, expectedPortal string) error {
+	if proof == nil {
+		return errors.New("stream proof is nil")
+	}
+	if proof.TargetPortal == "" {
+		return errors.New("stream proof missing target_portal")
+	}
+	if expectedPortal != "" && proof.TargetPortal != expectedPortal {
+		return fmt.Errorf("stream proof target_portal %q does not match expected %q", proof.TargetPortal, expectedPortal)
+	}
+	return nil
+}
+
 // VerifyProofAsymmetric verifies the entire signature chain of a proof in an mTLS environment.
 func VerifyProofAsymmetric(proof *pb.StreamAuthorizationProof, trustedCAPool *x509.CertPool) error {
 	if proof == nil {
@@ -135,6 +149,9 @@ func VerifyProofAsymmetric(proof *pb.StreamAuthorizationProof, trustedCAPool *x5
 		return errors.New("trusted CA pool is required")
 	}
 	for i, hop := range proof.Hops {
+		if hop.KeyType != "asymmetric" && hop.KeyType != "ed25519" {
+			return fmt.Errorf("unsupported key type %q for hop index %d (%s)", hop.KeyType, i, hop.NodeId)
+		}
 		if len(hop.Cert) == 0 {
 			return fmt.Errorf("hop index %d (%s) is missing certificate", i, hop.NodeId)
 		}
@@ -142,6 +159,12 @@ func VerifyProofAsymmetric(proof *pb.StreamAuthorizationProof, trustedCAPool *x5
 		cert, err := x509.ParseCertificate(hop.Cert)
 		if err != nil {
 			return fmt.Errorf("failed to parse certificate for hop index %d (%s): %w", i, hop.NodeId, err)
+		}
+		if cert.IsCA {
+			return fmt.Errorf("CA certificate rejected for hop index %d (%s)", i, hop.NodeId)
+		}
+		if cert.KeyUsage != 0 && cert.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+			return fmt.Errorf("certificate for hop index %d (%s) lacks digitalSignature key usage", i, hop.NodeId)
 		}
 
 		opts := x509.VerifyOptions{
@@ -154,6 +177,11 @@ func VerifyProofAsymmetric(proof *pb.StreamAuthorizationProof, trustedCAPool *x5
 
 		if cert.Subject.CommonName != hop.NodeId {
 			return fmt.Errorf("certificate CN %q does not match hop node_id %q", cert.Subject.CommonName, hop.NodeId)
+		}
+		if _, isEd := cert.PublicKey.(ed25519.PublicKey); isEd && hop.KeyType != "ed25519" {
+			return fmt.Errorf("hop index %d (%s) Ed25519 key requires key type ed25519", i, hop.NodeId)
+		} else if !isEd && hop.KeyType != "asymmetric" {
+			return fmt.Errorf("hop index %d (%s) key type %s does not match certificate key", i, hop.NodeId, hop.KeyType)
 		}
 
 		subProof := &pb.StreamAuthorizationProof{

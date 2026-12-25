@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -18,6 +19,35 @@ import (
 )
 
 const defaultTokenExchangeURL = "https://console.swii.sh/auth/token"
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func validateTokenURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || u.User != nil {
+		return fmt.Errorf("invalid token exchange URL %q", raw)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if isLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		return fmt.Errorf("insecure http token exchange URL %q is not allowed (https required)", raw)
+	default:
+		return fmt.Errorf("unsupported token exchange URL scheme %q (https required)", u.Scheme)
+	}
+}
 
 // TokenProvider dynamically supplies a gateway authentication token (such as a fresh
 // swt1. capability token) on each connect and reconnect.
@@ -91,6 +121,9 @@ func newExchangingTokenResolver(cfg Config, rootCAs *x509.CertPool) *exchangingT
 		httpClient = &http.Client{
 			Timeout:   15 * time.Second,
 			Transport: &http.Transport{TLSClientConfig: tlsConf},
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
 	}
 	return &exchangingTokenResolver{
@@ -130,6 +163,9 @@ func (r *exchangingTokenResolver) Invalidate() {
 }
 
 func (r *exchangingTokenResolver) exchange(ctx context.Context) (string, time.Time, error) {
+	if err := validateTokenURL(r.tokenURL); err != nil {
+		return "", time.Time{}, err
+	}
 	payload := map[string]string{}
 	if r.appKey != "" {
 		payload["grant_type"] = "app_key"

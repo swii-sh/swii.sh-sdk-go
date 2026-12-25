@@ -54,12 +54,14 @@ type dialOptions struct {
 	TokenProvider   TokenProvider
 	InvalidateToken func()
 	Cert            *tls.Certificate
-	TLSConfig       *tls.Config
-	RootCAs         *x509.CertPool
-	Scheme          string
-	Name            string
-	OIDC            *OIDCConfig
-	PortalTLS       *PortalTLSConfig
+	TLSConfig                  *tls.Config
+	RootCAs                    *x509.CertPool
+	ProofRootCAs               *x509.CertPool
+	AllowInsecureLegacyStreams bool
+	Scheme                     string
+	Name                       string
+	OIDC                       *OIDCConfig
+	PortalTLS                  *PortalTLSConfig
 }
 
 type quicStreamConn struct {
@@ -358,7 +360,7 @@ func handleStreams(ctx context.Context, qConn *quic.Conn, ln *connQueue, opts di
 				proof = p
 			} else {
 				_ = s.SetReadDeadline(time.Time{})
-				if opts.RootCAs != nil || opts.AuthToken != "" {
+				if !opts.AllowInsecureLegacyStreams || opts.ProofRootCAs != nil || opts.AuthToken != "" {
 					logger.Error("rejected unauthenticated legacy stream")
 					_ = s.Close()
 					return
@@ -387,20 +389,35 @@ func verifyStreamProof(proof *pb.StreamAuthorizationProof, opts dialOptions) err
 	if len(proof.Hops) == 0 {
 		return errors.New("stream proof has no hops")
 	}
+	var err error
 	hasCert := len(proof.Hops[0].Cert) > 0
-	if hasCert && opts.RootCAs != nil {
-		return VerifyProofAsymmetric(proof, opts.RootCAs)
+	if hasCert && opts.ProofRootCAs != nil {
+		err = VerifyProofAsymmetric(proof, opts.ProofRootCAs)
+	} else if !hasCert && opts.AuthToken != "" {
+		err = VerifyProofHMAC(proof, opts.AuthToken)
+	} else if opts.ProofRootCAs != nil {
+		err = VerifyProofAsymmetric(proof, opts.ProofRootCAs)
+	} else if opts.AuthToken != "" {
+		err = VerifyProofHMAC(proof, opts.AuthToken)
+	} else {
+		return errors.New("stream proof verification failed: no ProofRootCAs or AuthToken configured")
 	}
-	if !hasCert && opts.AuthToken != "" {
-		return VerifyProofHMAC(proof, opts.AuthToken)
+	if err != nil {
+		return err
 	}
-	if opts.RootCAs != nil {
-		return VerifyProofAsymmetric(proof, opts.RootCAs)
+	expectedPortal := ""
+	if opts.Scheme != "" && opts.Name != "" {
+		expectedPortal = opts.Scheme + "://" + opts.Name
 	}
-	if opts.AuthToken != "" {
-		return VerifyProofHMAC(proof, opts.AuthToken)
+	if tpErr := VerifyTargetPortal(proof, expectedPortal); tpErr != nil {
+		if opts.PortalTLS != nil && opts.PortalTLS.SNI != "" && opts.Scheme != "" {
+			if sniErr := VerifyTargetPortal(proof, opts.Scheme+"://"+opts.PortalTLS.SNI); sniErr == nil {
+				return nil
+			}
+		}
+		return tpErr
 	}
-	return errors.New("stream proof verification failed: no RootCAs or AuthToken configured")
+	return nil
 }
 
 func jitterDuration(base, jitter time.Duration) time.Duration {

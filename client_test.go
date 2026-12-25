@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -160,6 +161,73 @@ func TestVerifyProofHMAC(t *testing.T) {
 
 	require.NoError(t, VerifyProofHMAC(proof, token))
 	require.Error(t, VerifyProofHMAC(proof, "wrong-token"))
+
+	// Version 2 proof with length-prefixed canonical digest must verify cleanly.
+	proofV2 := &pb.StreamAuthorizationProof{
+		SessionId:    proof.SessionId,
+		ExpiresAt:    proof.ExpiresAt,
+		TargetPortal: proof.TargetPortal,
+		Client:       proof.Client,
+		Version:      ProofVersionV2,
+	}
+	macV2 := hmac.New(sha256.New, []byte(token))
+	macV2.Write(GetSignableBytesV2(proofV2, "gw-1"))
+	proofV2.Hops = append(proofV2.Hops, &pb.HopSignature{
+		NodeId:    "gw-1",
+		KeyType:   "hmac-sha256",
+		Signature: macV2.Sum(nil),
+	})
+	require.NoError(t, VerifyProofHMAC(proofV2, token))
+
+	// Unsupported version must be rejected.
+	badVer := &pb.StreamAuthorizationProof{
+		SessionId:    proofV2.SessionId,
+		ExpiresAt:    proofV2.ExpiresAt,
+		TargetPortal: proofV2.TargetPortal,
+		Client:       proofV2.Client,
+		Version:      99,
+		Hops:         proofV2.Hops,
+	}
+	require.Error(t, VerifyProofHMAC(badVer, token))
+
+	// Target portal binding checks.
+	require.NoError(t, VerifyTargetPortal(proof, "http://app"))
+	require.Error(t, VerifyTargetPortal(proof, "http://other"))
+	require.Error(t, VerifyTargetPortal(&pb.StreamAuthorizationProof{}, "http://app"))
+}
+
+func TestV2ProofDigestVector(t *testing.T) {
+	proof := &pb.StreamAuthorizationProof{
+		SessionId:    "sess-vector-1",
+		ExpiresAt:    1893456000,
+		TargetPortal: "http://app.acme.swii.sh",
+		Version:      ProofVersionV2,
+		Client: &pb.ClientIdentity{
+			UserId: "alice",
+			Realm:  "acme",
+			Claims: map[string]string{
+				"email": "alice@example.com",
+				"role":  "admin",
+			},
+		},
+		Hops: []*pb.HopSignature{{
+			NodeId:    "gw-1",
+			KeyType:   "hmac-sha256",
+			Signature: []byte{0x01, 0x02, 0x03, 0x04},
+		}},
+	}
+	got := GetSignableBytesV2(proof, "relay-2")
+	assert.Equal(t, "81d51e377e2e1f9f701ce5e45e883a51ebb072f40f66f2b4ef4118c3fd2d49d6", hex.EncodeToString(got))
+}
+
+func TestTokenResolverRejectsInsecureRemoteConsoleURL(t *testing.T) {
+	require.Error(t, validateTokenURL("http://console.example.com/auth/token"))
+	r := newExchangingTokenResolver(Config{
+		AuthToken: "swk1.dummy",
+		TokenURL:  "http://console.example.com/auth/token",
+	}, nil)
+	_, err := r.Token(context.Background())
+	require.Error(t, err)
 }
 
 func TestMultitenantOrgAndDomainDefaults(t *testing.T) {

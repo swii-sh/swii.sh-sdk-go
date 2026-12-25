@@ -145,6 +145,15 @@ type Config struct {
 	// TLSConfig is the optional custom TLS configuration for the QUIC transport layer.
 	TLSConfig *tls.Config
 
+	// ProofRootCAs optionally specifies a dedicated CA pool for verifying
+	// asymmetric StreamAuthorizationProofs, separate from TLSConfig.RootCAs.
+	// Defaults to the CA loaded from AuthCA when nil.
+	ProofRootCAs *x509.CertPool
+
+	// AllowInsecureLegacyStreams permits unsigned streams without a StreamAuthorizationProof.
+	// Defaults to false (fail closed).
+	AllowInsecureLegacyStreams bool
+
 	// Logger is an optional custom structured logger. If nil, slog.Default() is used.
 	Logger *slog.Logger
 }
@@ -429,19 +438,26 @@ func Listen(ctx context.Context, cfg Config) (net.Listener, error) {
 		}
 	}
 
+	proofRootCAs := cfg.ProofRootCAs
+	if proofRootCAs == nil {
+		proofRootCAs = caPool
+	}
+
 	ln, err := dialQuic(ctx, logger, dialOptions{
-		Addr:            cfg.GatewayAddr,
-		NetworkID:       cfg.NetworkID,
-		AuthToken:       cfg.AuthToken,
-		TokenProvider:   tokenProvider,
-		InvalidateToken: invalidateToken,
-		Cert:            clientCert,
-		TLSConfig:       clientTLS,
-		RootCAs:         clientTLS.RootCAs,
-		Scheme:          cfg.Scheme,
-		Name:            cfg.Name,
-		OIDC:            oidcCfg,
-		PortalTLS:       portalTLS,
+		Addr:                       cfg.GatewayAddr,
+		NetworkID:                  cfg.NetworkID,
+		AuthToken:                  cfg.AuthToken,
+		TokenProvider:              tokenProvider,
+		InvalidateToken:            invalidateToken,
+		Cert:                       clientCert,
+		TLSConfig:                  clientTLS,
+		RootCAs:                    clientTLS.RootCAs,
+		ProofRootCAs:               proofRootCAs,
+		AllowInsecureLegacyStreams: cfg.AllowInsecureLegacyStreams,
+		Scheme:                     cfg.Scheme,
+		Name:                       cfg.Name,
+		OIDC:                       oidcCfg,
+		PortalTLS:                  portalTLS,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("swiish.Listen: failed to establish connection: %w", err)
